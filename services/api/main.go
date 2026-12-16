@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -76,6 +77,7 @@ type InvoiceResponse struct {
 	InvoiceID      string    `json:"invoice_id"`
 	MessageID      string    `json:"message_id"`
 	PaymentRequest string    `json:"payment_request"`
+	PaymentHash    string    `json:"payment_hash"`
 	AmountSats     int64     `json:"amount_sats"`
 	Status         string    `json:"status"`
 	ExpiresAt      time.Time `json:"expires_at"`
@@ -98,6 +100,19 @@ type LightningWebhook struct {
 type blinkInvoiceResult struct {
 	PaymentRequest string
 	PaymentHash    string
+}
+
+var (
+	blinkAPIURL     = getenv("BLINK_API_URL", "https://api.blink.sv/graphql")
+	blinkHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	createBlink     = createBlinkInvoice
+)
+
+func init() {
+	if strings.ToLower(getenv("APP_ENV", "production")) == "development" &&
+		(getenv("BLINK_API_KEY", "") == "" || getenv("BLINK_WALLET_ID", "") == "") {
+		createBlink = createMockBlinkInvoice
+	}
 }
 
 func main() {
@@ -150,6 +165,7 @@ func main() {
 	protected.Use(middleware.Auth(jwtSecret, allowMockTokens))
 
 	protected.GET("/forms", state.listForms)
+	protected.GET("/forms/:id", state.getForm)
 	protected.POST("/forms", state.createForm)
 	protected.PUT("/forms/:id", state.updateForm)
 	protected.DELETE("/forms/:id", state.deleteForm)
@@ -214,6 +230,22 @@ func (s *AppState) listForms(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, forms)
+}
+
+func (s *AppState) getForm(c *gin.Context) {
+	ownerID, ok := middleware.OwnerID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	form, err := s.findForm(c.Param("id"), ownerID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, form)
 }
 
 func (s *AppState) createForm(c *gin.Context) {
@@ -473,7 +505,8 @@ func (s *AppState) createInvoice(c *gin.Context) {
 		strings.TrimSpace(req.SenderName),
 	)
 
-	blink, err := createBlinkInvoice(
+	blink, err := createBlink(
+		c.Request.Context(),
 		s.BlinkApiKey,
 		s.BlinkWalletID,
 		form.AmountSats,
@@ -573,17 +606,28 @@ func (s *AppState) createInvoice(c *gin.Context) {
 		InvoiceID:      invoiceID,
 		MessageID:      messageID,
 		PaymentRequest: paymentRequest,
+		PaymentHash:    paymentHash,
 		AmountSats:     form.AmountSats,
 		Status:         "pending",
 		ExpiresAt:      expiresAt,
 	})
 }
 func createBlinkInvoice(
+	ctx context.Context,
 	apiKey string,
 	walletID string,
 	amountSats int64,
 	memo string,
 ) (*blinkInvoiceResult, error) {
+	if apiKey == "" {
+		return nil, fmt.Errorf("BLINK_API_KEY is not configured")
+	}
+	if walletID == "" {
+		return nil, fmt.Errorf("BLINK_WALLET_ID is not configured")
+	}
+	if amountSats <= 0 {
+		return nil, fmt.Errorf("amount must be positive")
+	}
 
 	payload := map[string]any{
 		"query": `
@@ -613,9 +657,10 @@ func createBlinkInvoice(
 		return nil, err
 	}
 
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		ctx,
 		http.MethodPost,
-		"https://api.blink.sv/graphql",
+		blinkAPIURL,
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -625,7 +670,7 @@ func createBlinkInvoice(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-KEY", apiKey)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := blinkHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -636,6 +681,9 @@ func createBlinkInvoice(
 	}
 
 	var result struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
 		Data struct {
 			LnInvoiceCreate struct {
 				Invoice struct {
@@ -653,6 +701,10 @@ func createBlinkInvoice(
 		return nil, err
 	}
 
+	if len(result.Errors) > 0 {
+		return nil, fmt.Errorf("blink error: %s", result.Errors[0].Message)
+	}
+
 	invoice := result.Data.LnInvoiceCreate.Invoice
 
 	if len(result.Data.LnInvoiceCreate.Errors) > 0 {
@@ -665,10 +717,28 @@ func createBlinkInvoice(
 	if invoice.PaymentRequest == "" {
 		return nil, fmt.Errorf("blink returned empty invoice")
 	}
+	if invoice.PaymentHash == "" {
+		return nil, fmt.Errorf("blink returned empty payment hash")
+	}
 
 	return &blinkInvoiceResult{
 		PaymentRequest: invoice.PaymentRequest,
 		PaymentHash:    invoice.PaymentHash,
+	}, nil
+}
+
+func createMockBlinkInvoice(
+	_ context.Context,
+	apiKey string,
+	walletID string,
+	amountSats int64,
+	memo string,
+) (*blinkInvoiceResult, error) {
+	seed := fmt.Sprintf("%s|%s|%d|%s|%d", apiKey, walletID, amountSats, memo, time.Now().UnixNano())
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(seed)))
+	return &blinkInvoiceResult{
+		PaymentRequest: "lnbc" + fmt.Sprintf("%d", amountSats) + "p1mock" + hash[:16],
+		PaymentHash:    hash,
 	}, nil
 }
 
@@ -892,112 +962,6 @@ func getenv(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func runMigrations(db *sql.DB) error {
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS forms (
-			id          TEXT PRIMARY KEY,
-			owner_id    TEXT,
-			name        TEXT NOT NULL,
-			domain      TEXT NOT NULL,
-			amount_sats INTEGER NOT NULL,
-			created_at  DATETIME NOT NULL
-		);
-
-		CREATE TABLE IF NOT EXISTS messages (
-			id           TEXT PRIMARY KEY,
-			form_id      TEXT NOT NULL,
-			sender_name  TEXT NOT NULL,
-			sender_email TEXT NOT NULL,
-			body         TEXT NOT NULL,
-			status       TEXT NOT NULL DEFAULT 'pending',
-			payment_hash TEXT,
-			created_at   DATETIME NOT NULL,
-			paid_at      DATETIME
-		);
-
-		CREATE TABLE IF NOT EXISTS invoices (
-			id              TEXT PRIMARY KEY,
-			message_id      TEXT NOT NULL,
-			amount_sats     INTEGER NOT NULL,
-			payment_request TEXT NOT NULL,
-			payment_hash    TEXT,
-			status          TEXT NOT NULL DEFAULT 'pending',
-			preimage        TEXT,
-			created_at      DATETIME NOT NULL,
-			paid_at         DATETIME,
-			expires_at      DATETIME NOT NULL
-		);
-
-		CREATE TABLE IF NOT EXISTS webhook_events (
-			id         TEXT PRIMARY KEY,
-			invoice_id TEXT NOT NULL,
-			payload    TEXT NOT NULL,
-			created_at DATETIME NOT NULL
-		);
-	`)
-	if err != nil {
-		return err
-	}
-
-	// Upgrade existing databases without destroying existing data.
-	rows, err := db.Query("PRAGMA table_info(forms)")
-	if err != nil {
-		return err
-	}
-
-	hasOwnerID := false
-
-	for rows.Next() {
-		var cid, notNull, primaryKey int
-		var name, columnType string
-		var defaultValue sql.NullString
-
-		if err := rows.Scan(
-			&cid,
-			&name,
-			&columnType,
-			&notNull,
-			&defaultValue,
-			&primaryKey,
-		); err != nil {
-			rows.Close()
-			return err
-		}
-
-		if name == "owner_id" {
-			hasOwnerID = true
-		}
-	}
-
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	if !hasOwnerID {
-		if _, err := db.Exec("ALTER TABLE forms ADD COLUMN owner_id TEXT"); err != nil {
-			return err
-		}
-	}
-
-	// Preserve ownership of the existing development demo form.
-	if _, err := db.Exec(
-		"UPDATE forms SET owner_id = ? WHERE id = ? AND owner_id IS NULL",
-		"demo-user",
-		"demo-form",
-	); err != nil {
-		return err
-	}
-
-	_, err = db.Exec(`
-		CREATE INDEX IF NOT EXISTS idx_forms_owner_id
-		ON forms(owner_id)
-	`)
-
-	return err
 }
 
 func seedDefaultForm(db *sql.DB) error {

@@ -18,18 +18,28 @@ function getAuthHeaders() {
   return headers;
 }
 
-export async function createInvoice(site_id: string, message: string, amount_sats: number) {
+export async function createInvoice(
+  form_id: string,
+  body: string,
+  amount_sats: number,
+  sender_name = "Guest",
+  sender_email = "guest@example.com",
+) {
   const response = await fetch(`${API_BASE_URL}/invoices`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ site_id, message, amount_sats }),
+    body: JSON.stringify({ form_id, sender_name, sender_email, body, amount_sats }),
   });
 
   if (!response.ok) {
     throw new Error("Failed to create invoice");
   }
 
-  return response.json();
+  const invoice = await response.json();
+  return {
+    ...invoice,
+    payment_hash: invoice.payment_hash ?? invoice.invoice_id,
+  };
 }
 
 export async function checkInvoice(payment_hash: string) {
@@ -37,32 +47,39 @@ export async function checkInvoice(payment_hash: string) {
   if (!response.ok) {
     throw new Error("Failed to check invoice status");
   }
-  return response.json();
+  const invoice = await response.json();
+  return { ...invoice, paid: invoice.status === "paid" };
 }
 
-export async function getSite(site_id: string) {
-  const response = await fetch(`${API_BASE_URL}/sites/${site_id}`, {
+export async function getForm(form_id: string) {
+  const response = await fetch(`${API_BASE_URL}/forms/${form_id}`, {
     headers: getAuthHeaders(),
   });
   if (!response.ok) {
-    throw new Error("Site not found");
+    throw new Error("Form not found");
   }
   return response.json();
 }
 
-export async function getSubmissions(site_id: string) {
-  const response = await fetch(`${API_BASE_URL}/sites/${site_id}/submissions`, {
+// Backwards-compatible alias for the legacy "site" terminology.
+export const getSite = getForm;
+
+export async function getMessages(formId?: string) {
+  const response = await fetch(`${API_BASE_URL}/messages`, {
     headers: getAuthHeaders(),
   });
   if (!response.ok) {
-    throw new Error("Failed to load submissions");
+    throw new Error("Failed to load messages");
   }
-  return response.json();
+  const messages = await response.json();
+  return formId ? messages.filter((m: { form_id: string }) => m.form_id === formId) : messages;
 }
 
-// Aliases for the Dashboard UI
+// Backwards-compatible alias for the legacy "submission" terminology.
+export const getSubmissions = getMessages;
+
 export async function getForms() {
-  const response = await fetch(`${API_BASE_URL}/sites`, {
+  const response = await fetch(`${API_BASE_URL}/forms`, {
     headers: getAuthHeaders(),
   });
   if (!response.ok) {
@@ -71,28 +88,17 @@ export async function getForms() {
   return response.json();
 }
 
-export async function getMessages() {
-  const response = await fetch(`${API_BASE_URL}/submissions`, {
-    headers: getAuthHeaders(),
-  });
-  if (!response.ok) {
-    throw new Error("Failed to load messages");
-  }
-  return response.json();
-}
-
 export async function createForm(data: { name: string; domain: string; amount_sats: number }) {
-  const response = await fetch(`${API_BASE_URL}/sites`, {
+  const response = await fetch(`${API_BASE_URL}/forms`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       ...getAuthHeaders(),
     },
     body: JSON.stringify({
-      owner_id: "demo-user",
       name: data.name,
       domain: data.domain,
-      min_amount_sats: data.amount_sats,
+      amount_sats: data.amount_sats,
     }),
   });
 
@@ -107,8 +113,8 @@ export async function updateForm(
   id: string,
   data: { name: string; domain: string; amount_sats: number },
 ) {
-  const response = await fetch(`${API_BASE_URL}/sites/${id}`, {
-    method: "PATCH",
+  const response = await fetch(`${API_BASE_URL}/forms/${id}`, {
+    method: "PUT",
     headers: {
       "Content-Type": "application/json",
       ...getAuthHeaders(),
@@ -116,7 +122,7 @@ export async function updateForm(
     body: JSON.stringify({
       name: data.name,
       domain: data.domain,
-      min_amount_sats: data.amount_sats,
+      amount_sats: data.amount_sats,
     }),
   });
 
@@ -128,7 +134,7 @@ export async function updateForm(
 }
 
 export async function deleteForm(id: string) {
-  const response = await fetch(`${API_BASE_URL}/sites/${id}`, {
+  const response = await fetch(`${API_BASE_URL}/forms/${id}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
@@ -138,23 +144,8 @@ export async function deleteForm(id: string) {
   }
 }
 
-export async function createSite(owner_id: string, name: string) {
-  const response = await fetch(`${API_BASE_URL}/sites`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getAuthHeaders(),
-    },
-    body: JSON.stringify({ owner_id, name }),
-  });
-
-  if (!response.ok) {
-    throw new Error("Failed to create site");
-  }
-
-  return response.json();
-}
-
+// Withdrawal is not implemented by the Go backend yet; this remains on the
+// legacy backend surface until the withdrawal milestone lands.
 export async function withdrawSats(site_id: string, invoice: string) {
   const response = await fetch(`${API_BASE_URL}/withdraw`, {
     method: "POST",
